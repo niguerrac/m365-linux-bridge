@@ -77,6 +77,11 @@ DEFAULT_EXCLUDED_FOLDERS = {
     ".pytest_cache", "bin", "obj", ".vs", ".dart_tool", "dist",
     ".venv", "env", "target", "intermediates"
 }
+# Basura de Unity en repos de alumnos. Solo se ignora dentro de carpetas "Revision_*",
+# para no dejar fuera una carpeta llamada "Library" o "Logs" del resto del OneDrive.
+UNITY_JUNK_FOLDERS = {
+    "library", "temp", "obj", "logs", "usersettings", "memorycaptures", "build", "builds"
+}
 MAX_FOLDER_DEPTH = 10
 MAX_URL_LENGTH = 1024
 
@@ -90,6 +95,13 @@ def is_ignored_path(p: Path, excluded_folders: set, local_drive: Optional[Path] 
     all_excluded = DEFAULT_EXCLUDED_FOLDERS | excluded_folders
     if any(part in all_excluded for part in p.parts):
         return True
+
+    folders = p.parts if is_dir else p.parts[:-1]
+    for i, part in enumerate(folders):
+        if part.startswith("Revision_"):
+            if any(f.lower() in UNITY_JUNK_FOLDERS for f in folders[i + 1:]):
+                return True
+            break
 
     if local_drive is not None:
         try:
