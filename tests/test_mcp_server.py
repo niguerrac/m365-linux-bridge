@@ -201,3 +201,42 @@ class TestSyncTools(McpServerTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMailParsing(unittest.TestCase):
+    def test_parse_mail_row_limpia_iconos_y_fecha(self):
+        r = M.parse_mail_row(["", "Ana Perez", "", "Hola PETVisión", "Lun 16:44", "Texto previo", "Bandeja de entrada"])
+        self.assertEqual(r["sender"], "Ana Perez")
+        self.assertEqual(r["subject"], "Hola PETVisión")
+        self.assertEqual(r["date"], "Lun 16:44")
+        self.assertEqual(r["preview"], "Texto previo")
+
+    def test_parse_mail_row_corta_si_pocas_lineas(self):
+        self.assertIsNone(M.parse_mail_row(["solo"]))
+
+    def test_parse_header(self):
+        h = ["Asunto X", "", "JT", "Jorge V", "Para:", "", "Ana;", "Beto", "Cc:", "Carla",
+             "Lun 20/07/2026 13:22", "Cuerpo"]
+        i = M.parse_header(h)
+        self.assertEqual(i["from"], "Jorge V")
+        self.assertEqual(i["to"], "Ana; Beto")
+        self.assertEqual(i["cc"], "Carla")
+        self.assertEqual(i["date"], "Lun 20/07/2026 13:22")
+
+    def test_clean_body(self):
+        self.assertEqual(M.clean_body("a  \n\n\n\nb\xa0\n"), "a\n\nb")
+
+
+class TestReadEmailRouting(McpServerTestBase):
+    def test_cuenta_invalida_sin_navegador(self):
+        with fake_browser() as calls:
+            res = run(M.m365_read_email(query="x", account="nope"))
+            self.assertTrue(res.startswith("Error:"))
+            self.assertTrue(run(M.m365_read_email(index=0)).startswith("Error:"))
+        self.assertEqual(calls, [])
+
+    def test_enruta_cuenta(self):
+        with fake_browser() as calls:
+            with self.assertRaises(RuntimeError):
+                run(M.m365_read_email(query="x", account="Trabajo"))
+        self.assertEqual(calls, [self.second])

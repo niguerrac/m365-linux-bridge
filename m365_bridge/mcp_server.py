@@ -103,12 +103,138 @@ async def m365_list_emails(count: int = 10, account: Optional[str] = None) -> st
             if should_close:
                 await context.close()
 
+_MAIL_URL = "https://outlook.cloud.microsoft/mail/"
+
+_SEARCH_INPUT_SEL = ('input[aria-label*="Buscar"], input[placeholder*="Buscar"], '
+                     'input[aria-label*="Search"], input[placeholder*="Search"], #topSearchInput')
+
+# Extrae las filas de la lista de mensajes (bandeja o resultados de búsqueda).
+_ROWS_JS = """() => {
+    let items = Array.from(document.querySelectorAll('div[data-convid]'));
+    if (!items.length) items = Array.from(document.querySelectorAll('div[role="option"]'));
+    return items.map(el => ({
+        id: el.getAttribute('data-convid') || el.getAttribute('data-item-index') || '',
+        lines: (el.innerText || '').split('\\n').map(t => t.trim()).filter(t => t.length > 0),
+    }));
+}"""
+
+_DATE_RE = None
+
+
+def _looks_like_date(line: str) -> bool:
+    """True si la línea parece fecha/hora de Outlook (``10:35``, ``mar 12/12``, ``12/12/2025``, ``ayer``...)."""
+    import re
+    global _DATE_RE
+    if _DATE_RE is None:
+        _DATE_RE = re.compile(
+            r"^(\d{1,2}:\d{2}(\s?[ap]\.?\s?m\.?)?"
+            r"|\d{1,2}[/.-]\d{1,2}([/.-]\d{2,4})?"
+            r"|(lun|mar|mi[eé]|jue|vie|s[aá]b|dom|mon|tue|wed|thu|fri|sat|sun)[a-z.]*(\s+\d{1,2}[/.-]\d{1,2}([/.-]\d{2,4})?|\s+\d{1,2}:\d{2})?"
+            r"|(ayer|hoy|yesterday|today)"
+            r"|\d{1,2}\s+de\s+\w+(\s+de\s+\d{4})?"
+            r"|\d{1,2}\s+\w{3,4}\.?(\s+\d{4})?)$", re.IGNORECASE)
+    return bool(_DATE_RE.match(line.strip()))
+
+
+_NOISE_LINES = {"sin leer", "unread", "leído", "read", "marcar como leído", "mark as read",
+                "eliminar", "delete", "archivar", "archive", "anclar", "pin", "marcar", "flag"}
+
+
+def parse_mail_row(lines: List[str]) -> Optional[Dict[str, str]]:
+    """Convierte las líneas de texto de una fila de Outlook en remitente/asunto/fecha/vista previa."""
+    import re
+    clean = []
+    for l in lines:
+        l = re.sub(r"[\ue000-\uf8ff\u200b-\u200f]", "", l or "").strip()  # glifos de iconos
+        if l and l.lower() not in _NOISE_LINES:
+            clean.append(l)
+    if len(clean) < 2:
+        return None
+    date = ""
+    rest = []
+    for i, l in enumerate(clean):
+        if not date and i >= 2 and _looks_like_date(l):
+            date = l
+        else:
+            rest.append(l)
+    preview = " ".join(rest[2:])
+    preview = re.sub(r"(\s*-\s*)?Bandeja de entrada\s*$", "", preview).strip()
+    if len(preview) > 300:
+        preview = preview[:300].rstrip() + "…"
+    return {"sender": rest[0], "subject": rest[1] if len(rest) > 1 else "Sin asunto",
+            "date": date, "preview": preview}
+
+
+def format_mail_rows(rows: List[Dict[str, str]]) -> str:
+    out = []
+    for i, e in enumerate(rows, 1):
+        fecha = f"\n   Fecha: {e['date']}" if e.get("date") else ""
+        out.append(f"{i}. De: {e['sender']}\n   Asunto: {e['subject']}{fecha}\n   Vista previa: {e['preview']}\n")
+    return "\n".join(out)
+
+
+async def _snapshot_rows(page) -> List[Dict[str, Any]]:
+    return await page.evaluate(_ROWS_JS)
+
+
+async def _wait_rows_stable(page, timeout_ms: int = 8000, interval_ms: int = 500) -> List[Dict[str, Any]]:
+    """Espera a que la lista de mensajes deje de cambiar (dos lecturas iguales seguidas)."""
+    prev = None
+    waited = 0
+    rows: List[Dict[str, Any]] = []
+    while waited <= timeout_ms:
+        rows = await _snapshot_rows(page)
+        sig = [(r.get("id"), tuple(r.get("lines", [])[:2])) for r in rows]
+        if rows and sig == prev:
+            return rows
+        prev = sig
+        await page.wait_for_timeout(interval_ms)
+        waited += interval_ms
+    return rows
+
+
+async def _run_search(page, query: str) -> List[Dict[str, Any]]:
+    """Lanza la búsqueda en Outlook Web y devuelve las filas de resultados (ya actualizadas).
+
+    Toma una foto de la bandeja inicial, escribe la consulta y pulsa Enter; después espera a que
+    la URL pase a modo búsqueda o a que la lista difiera de la inicial, y a que se estabilice.
+    """
+    await page.wait_for_selector('div[data-convid], div[role="option"], div[role="listbox"]', timeout=25000)
+    initial = await _wait_rows_stable(page, timeout_ms=4000)
+    initial_ids = [r.get("id") for r in initial]
+    search_input = await page.wait_for_selector(_SEARCH_INPUT_SEL, timeout=20000)
+    await search_input.click()
+    await search_input.fill("")
+    await search_input.type(query, delay=20)
+    await page.keyboard.press("Enter")
+
+    changed = False
+    for _ in range(40):  # hasta ~20s
+        await page.wait_for_timeout(500)
+        url = page.url.lower()
+        rows = await _snapshot_rows(page)
+        ids = [r.get("id") for r in rows]
+        if "/search" in url or "searchterm" in url or (ids and ids != initial_ids) or (not ids and initial_ids):
+            changed = True
+            break
+    # tras detectar el cambio, esperar a que los resultados dejen de cambiar
+    rows = await _wait_rows_stable(page, timeout_ms=8000)
+    if not changed and [r.get("id") for r in rows] == initial_ids:
+        # la búsqueda no alteró la lista: no devolver la bandeja como si fueran resultados
+        return []
+    return rows
+
+
 @mcp.tool()
-async def m365_search_emails(query: str, account: Optional[str] = None) -> str:
+async def m365_search_emails(query: str, account: Optional[str] = None, count: int = 10) -> str:
     """Busca correos en Outlook institucional por palabra clave, remitente o tema.
 
+    Devuelve remitente, asunto, fecha/hora y vista previa de los resultados reales de la búsqueda.
+
     Args:
+        query: texto a buscar.
         account: id, alias o email de la cuenta M365 (opcional; por defecto la cuenta por defecto).
+        count: máximo de resultados a devolver (por defecto 10).
     """
     try:
         acc = _resolve_account(account)
@@ -119,35 +245,164 @@ async def m365_search_emails(query: str, account: Optional[str] = None) -> str:
         page = None
         try:
             page = await context.new_page()
-            await navigate_and_handle_prompts(page, "https://outlook.cloud.microsoft/mail/", timeout=35000)
-            search_input = await page.wait_for_selector('input[aria-label*="Buscar"], input[placeholder*="Buscar"]', timeout=20000)
-            await search_input.fill(query)
-            await page.keyboard.press("Enter")
-            await page.wait_for_timeout(4000)
-
-            emails = await page.evaluate('''() => {
-                const items = Array.from(document.querySelectorAll('div[data-convid], div[role="option"]'));
-                const results = [];
-                for (let item of items.slice(0, 10)) {
-                    const text = item.innerText.split('\\n').filter(t => t.trim().length > 0);
-                    if (text.length >= 2) {
-                        results.push({
-                            sender: text[0] || 'Desconocido',
-                            subject: text[1] || 'Sin asunto',
-                            preview: text.slice(2, 4).join(' - ')
-                        });
-                    }
-                }
-                return results;
-            }''')
+            await navigate_and_handle_prompts(page, _MAIL_URL, timeout=35000)
+            raw = await _run_search(page, query)
+            emails = [r for r in (parse_mail_row(x["lines"]) for x in raw) if r][:max(1, count)]
 
             if not emails:
                 return f"No se encontraron correos para la búsqueda: '{query}'."
 
-            output = [f"=== Resultados de búsqueda para '{query}' ({len(emails)}) ==="]
-            for i, email in enumerate(emails, 1):
-                output.append(f"{i}. De: {email['sender']}\n   Asunto: {email['subject']}\n   Vista previa: {email['preview']}\n")
-            return "\n".join(output)
+            return f"=== Resultados de búsqueda para '{query}' ({len(emails)}) ===\n" + format_mail_rows(emails)
+        finally:
+            if page:
+                await page.close()
+            if should_close:
+                await context.close()
+
+_READ_JS = """() => {
+    const pane = document.querySelector('div[role="main"] [aria-label*="Panel de lectura"], div[role="main"] [aria-label*="Reading pane"], #ReadingPaneContainerId, div[data-app-section="ConversationContainer"], div[role="main"]');
+    if (!pane) return null;
+    const body = pane.querySelector('[aria-label="Cuerpo del mensaje"], [aria-label="Message body"], #UniqueMessageBody, div[id^="UniqueMessageBody"]');
+    const subj = pane.querySelector('[role="heading"], span[id*="Subject"], div[class*="subject" i]');
+    const links = body ? Array.from(body.querySelectorAll('a[href]')).map(a => ({text: (a.innerText||'').trim(), href: a.href})).filter(l => /^https?:/.test(l.href)) : [];
+    const atts = Array.from(pane.querySelectorAll('[role="listbox"][aria-label*="djunto"] [role="option"], [role="listbox"][aria-label*="ttachment"] [role="option"], div[id^="attachment"]')).map(a => (a.getAttribute('aria-label') || a.innerText || '').trim()).filter(Boolean);
+    return {
+        header: (pane.innerText || '').split('\\n').map(t => t.trim()).filter(Boolean).slice(0, 40),
+        subject: subj ? (subj.innerText || '').trim() : '',
+        body: body ? (body.innerText || '') : '',
+        links: links, attachments: atts,
+    };
+}"""
+
+
+def clean_body(text: str) -> str:
+    """Normaliza el cuerpo: quita espacios finales y colapsa líneas en blanco repetidas."""
+    import re
+    lines = [l.rstrip() for l in (text or "").replace("\r", "").replace("\xa0", " ").split("\n")]
+    out = "\n".join(lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", out)
+
+
+def parse_header(header: List[str]) -> Dict[str, str]:
+    """Extrae De / Para / Cc / Fecha del inicio del panel de lectura de Outlook.
+
+    Estructura observada: ``asunto, ..., iniciales, remitente, Para:, dest1;, dest2, [Cc:, ...], fecha, cuerpo``.
+    """
+    import re
+    lines = []
+    for l in header:
+        l = re.sub(r"[\ue000-\uf8ff\u200b-\u200f]", "", l or "").strip()
+        if l:
+            lines.append(l)
+    info = {"from": "", "to": "", "cc": "", "date": ""}
+    labels = {"para:": "to", "to:": "to", "cc:": "cc"}
+    try:
+        first = next(i for i, l in enumerate(lines) if l.lower() in ("para:", "to:"))
+    except StopIteration:
+        return info
+    if first > 0:
+        info["from"] = lines[first - 1]
+    cur = None
+    parts: Dict[str, List[str]] = {"to": [], "cc": []}
+    for l in lines[first:]:
+        low = l.lower()
+        if low in labels:
+            cur = labels[low]
+            continue
+        if cur is None:
+            continue
+        if re.search(r"\d{1,2}:\d{2}", l) and _looks_like_date_long(l):
+            info["date"] = l
+            break
+        if low.startswith(("iniciar respuesta", "resumir")):
+            break
+        parts[cur].append(l)
+    info["to"] = " ".join(parts["to"]).strip()
+    info["cc"] = " ".join(parts["cc"]).strip()
+    return info
+
+
+def _looks_like_date_long(line: str) -> bool:
+    import re
+    return bool(re.search(r"(\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}\s+de\s+\w+|\b(lun|mar|mi[eé]|jue|vie|s[aá]b|dom|mon|tue|wed|thu|fri|sat|sun)\w*)", line, re.I))
+
+
+@mcp.tool()
+async def m365_read_email(query: Optional[str] = None, subject: Optional[str] = None,
+                          sender: Optional[str] = None, index: int = 1,
+                          account: Optional[str] = None) -> str:
+    """Abre un correo de Outlook institucional y devuelve su contenido completo.
+
+    Si se da `query`, `subject` o `sender` se busca primero y se abre el resultado número `index`
+    (1 = primero). Sin ninguno de ellos se abre el correo número `index` de la bandeja de entrada.
+    Devuelve remitente, destinatarios, asunto, fecha, cuerpo en texto limpio, enlaces y adjuntos.
+
+    Args:
+        query: texto libre a buscar (opcional).
+        subject: asunto a buscar (opcional; se combina con query y sender).
+        sender: remitente a buscar (opcional).
+        index: posición (desde 1) del correo a abrir dentro de la lista/resultados.
+        account: id, alias o email de la cuenta M365 (opcional; por defecto la cuenta por defecto).
+    """
+    try:
+        acc = _resolve_account(account)
+    except ValueError as e:
+        return f"Error: {e}"
+    if index < 1:
+        return "Error: index debe ser >= 1."
+    terms = []
+    if query and query.strip():
+        terms.append(query.strip())
+    if subject and subject.strip():
+        terms.append(f'subject:"{subject.strip()}"')
+    if sender and sender.strip():
+        terms.append(f'from:"{sender.strip()}"')
+    search = " ".join(terms)
+    async with async_playwright() as p:
+        context, should_close = await get_browser_context(p, acc)
+        page = None
+        try:
+            page = await context.new_page()
+            await navigate_and_handle_prompts(page, _MAIL_URL, timeout=35000)
+            if search:
+                rows = await _run_search(page, search)
+            else:
+                await page.wait_for_selector('div[data-convid], div[role="option"]', timeout=25000)
+                rows = await _wait_rows_stable(page, timeout_ms=6000)
+            if not rows:
+                return f"No se encontraron correos para: '{search or 'bandeja de entrada'}'."
+            if index > len(rows):
+                return f"Solo hay {len(rows)} correo(s); index={index} está fuera de rango."
+            items = page.locator('div[data-convid]' if await page.locator('div[data-convid]').count() else 'div[role="option"]')
+            await items.nth(index - 1).click()
+            data = None
+            for _ in range(30):  # hasta ~15s a que cargue el panel de lectura
+                await page.wait_for_timeout(500)
+                data = await page.evaluate(_READ_JS)
+                if data and data.get("body", "").strip():
+                    break
+            if not data or not data.get("body", "").strip():
+                return "Error: no se pudo cargar el cuerpo del correo en el panel de lectura."
+            await page.wait_for_timeout(500)
+            data = await page.evaluate(_READ_JS) or data
+            hdr = parse_header(data.get("header", []))
+            row = parse_mail_row(rows[index - 1]["lines"]) or {}
+            out = [
+                f"De: {hdr['from'] or row.get('sender', '')}",
+                f"Para: {hdr['to']}",
+            ]
+            if hdr["cc"]:
+                out.append(f"Cc: {hdr['cc']}")
+            out.append(f"Asunto: {data.get('subject') or row.get('subject', '')}")
+            out.append(f"Fecha: {hdr['date'] or row.get('date', '')}")
+            out.append("\n--- Cuerpo ---\n" + clean_body(data["body"]))
+            links = data.get("links") or []
+            if links:
+                out.append("\n--- Enlaces ---\n" + "\n".join(f"- {l['text'] or l['href']}: {l['href']}" for l in links[:30]))
+            atts = data.get("attachments") or []
+            if atts:
+                out.append("\n--- Adjuntos ---\n" + "\n".join(f"- {a}" for a in atts))
+            return "\n".join(out)
         finally:
             if page:
                 await page.close()
