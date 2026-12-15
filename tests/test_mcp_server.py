@@ -99,6 +99,143 @@ def fake_browser():
         yield calls
 
 
+class FakeLoc:
+    def __init__(self, page, sel):
+        self.page, self.sel = page, sel
+        self.first = self
+
+    def nth(self, i):
+        return self
+
+    async def click(self):
+        self.page.log.append(("click", self.sel))
+
+    async def fill(self, v):
+        self.page.log.append(("fill", self.sel, v))
+        self.page.subject = v
+
+    async def is_visible(self):
+        return True
+
+    async def count(self):
+        return 1
+
+    async def evaluate(self, js):
+        self.page.log.append(("evaluate", self.sel))
+
+    async def input_value(self):
+        return self.page.subject
+
+
+class FakeKB:
+    def __init__(self, log):
+        self.log = log
+
+    async def insert_text(self, t):
+        self.log.append(("text", t))
+
+    async def press(self, k):
+        self.log.append(("press", k))
+
+
+class FakePage:
+    def __init__(self):
+        self.log, self.subject = [], "Re: original"
+        self.keyboard = FakeKB(self.log)
+
+    def locator(self, sel):
+        return FakeLoc(self, sel)
+
+    async def wait_for_timeout(self, ms):
+        pass
+
+    async def close(self):
+        pass
+
+
+@contextlib.contextmanager
+def draft_browser(page):
+    class Ctx:
+        async def new_page(self):
+            return page
+
+        async def close(self):
+            pass
+
+    async def fake_get(p, account=None):
+        return Ctx(), True
+
+    class FakePW:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *a):
+            return False
+
+    async def nav(*a, **k):
+        return None
+
+    async def fake_search(pg, q):
+        return [{"id": "1", "lines": []}]
+
+    with mock.patch.object(M, "get_browser_context", fake_get), \
+            mock.patch.object(M, "async_playwright", lambda: FakePW()), \
+            mock.patch.object(M, "navigate_and_handle_prompts", nav), \
+            mock.patch.object(M, "_run_search", fake_search):
+        yield
+
+
+class TestDraftEmail(McpServerTestBase):
+    def _clicks(self, page):
+        return [e[1] for e in page.log if e[0] == "click"]
+
+    def test_validaciones_sin_navegador(self):
+        with fake_browser() as calls:
+            self.assertIn("desconocida", run(M.m365_draft_email("b", to="a@b.c", account="nope")))
+            self.assertIn("destinatario", run(M.m365_draft_email("b", subject="s")))
+            self.assertIn("vacío", run(M.m365_draft_email("", to="a@b.c")))
+        self.assertEqual(calls, [])
+
+    def test_borrador_nuevo(self):
+        page = FakePage()
+        with draft_browser(page):
+            res = run(M.m365_draft_email("hola\nmundo", to="a@b.c; d@e.f", cc=["c@d.e"], subject="Asunto X"))
+        self.assertIn("Borrador guardado (sin enviar)", res)
+        self.assertIn("a@b.c, d@e.f", res)
+        self.assertIn("CC: c@d.e", res)
+        self.assertIn("Asunto X", res)
+        self.assertIn(("fill", 'input[aria-label="Asunto"], input[placeholder*="asunto"]', "Asunto X"), page.log)
+        self.assertIn(("text", "hola\nmundo"), page.log)
+        self.assertIn(("evaluate", 'div[aria-label="Cuerpo del mensaje"], div[role="textbox"]'), page.log)
+        self.assertIn(("press", "Control+S"), page.log)
+        self.assertTrue(any("Nuevo" in c for c in self._clicks(page)))
+        self.assertFalse(any("Enviar" in c for c in self._clicks(page)))
+        self.assertNotIn(("press", "Control+Enter"), page.log)
+
+    def test_respuesta_como_borrador(self):
+        page = FakePage()
+        with draft_browser(page):
+            res = run(M.m365_draft_email("gracias", reply_to_query="factura", reply_all=True))
+        self.assertIn("Borrador guardado (sin enviar)", res)
+        self.assertIn("respuesta a todos", res)
+        self.assertIn("Re: original", res)
+        clicks = self._clicks(page)
+        self.assertTrue(any("Responder a todos" in c for c in clicks))
+        self.assertFalse(any("Nuevo" in c for c in clicks))
+        self.assertFalse(any("Enviar" in c for c in clicks))
+        # en respuestas no se borra el texto citado
+        self.assertFalse(any(e[0] == "evaluate" for e in page.log))
+        self.assertIn(("press", "Control+Home"), page.log)
+
+    def test_respuesta_simple(self):
+        page = FakePage()
+        with draft_browser(page):
+            run(M.m365_draft_email("ok", reply_to_query="x"))
+        clicks = self._clicks(page)
+        self.assertFalse(any("Responder a todos" in c and c.startswith('button[aria-label="Responder a todos"]') for c in clicks))
+        self.assertTrue(any(c.startswith('button[aria-label="Responder"]') for c in clicks))
+
+
 class TestRouting(McpServerTestBase):
     def _assert_routes(self, make_call):
         with fake_browser() as calls:

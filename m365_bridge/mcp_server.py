@@ -546,6 +546,142 @@ async def m365_send_email(
             if should_close:
                 await context.close()
 
+def _split_addrs(value: Optional[Union[str, List[str]]]) -> List[str]:
+    if not value:
+        return []
+    if isinstance(value, list):
+        return [v.strip() for v in value if v and v.strip()]
+    return [v.strip() for v in value.replace(";", ",").split(",") if v.strip()]
+
+
+@mcp.tool()
+async def m365_draft_email(
+    body: str,
+    to: Optional[Union[str, List[str]]] = None,
+    cc: Optional[Union[str, List[str]]] = None,
+    subject: Optional[str] = None,
+    reply_to_query: Optional[str] = None,
+    reply_all: bool = False,
+    account: Optional[str] = None,
+    clear_signature: bool = True,
+) -> str:
+    """Crea un BORRADOR en Outlook Web sin enviarlo (nunca pulsa Enviar).
+
+    Sin `reply_to_query` crea un correo nuevo (requiere `to`). Con `reply_to_query` busca y abre
+    ese correo y pulsa Responder (o Responder a todos si `reply_all`); `to`, `cc` y `subject`
+    son entonces opcionales y se añaden/ajustan solo si se indican.
+
+    Args:
+        body: texto del mensaje (se preservan los saltos de línea).
+        to: destinatario(s); obligatorio salvo que sea una respuesta.
+        cc: destinatario(s) en copia (opcional).
+        subject: asunto (obligatorio en correo nuevo; en respuesta solo si se quiere cambiar).
+        reply_to_query: búsqueda del correo al que responder (opcional).
+        reply_all: si es True responde a todos en vez de solo al remitente.
+        account: id, alias o email de la cuenta M365 (opcional).
+        clear_signature: si es True (por defecto) elimina la firma automática en correos nuevos.
+            En respuestas se conserva el texto citado y el cuerpo se escribe encima.
+    """
+    try:
+        acc = _resolve_account(account)
+    except ValueError as e:
+        return f"Error: {e}"
+    to_list = _split_addrs(to)
+    cc_list = _split_addrs(cc)
+    is_reply = bool(reply_to_query and reply_to_query.strip())
+    if not is_reply and not to_list:
+        return "Error: No se especificó ningún destinatario en 'to'."
+    if not body:
+        return "Error: 'body' está vacío."
+
+    async with async_playwright() as p:
+        context, should_close = await get_browser_context(p, acc)
+        page = None
+        try:
+            page = await context.new_page()
+            await navigate_and_handle_prompts(page, _MAIL_URL, timeout=35000)
+            await page.wait_for_timeout(2000)
+
+            if is_reply:
+                rows = await _run_search(page, reply_to_query.strip())
+                if not rows:
+                    return f"Error: no se encontró ningún correo para responder: '{reply_to_query}'."
+                items = page.locator('div[data-convid]' if await page.locator('div[data-convid]').count() else 'div[role="option"]')
+                await items.nth(0).click()
+                await page.wait_for_timeout(2500)
+                label = "Responder a todos" if reply_all else "Responder"
+                reply_btn = page.locator(f'button[aria-label="{label}"], button:has-text("{label}")').first
+                await reply_btn.click()
+                await page.wait_for_timeout(2500)
+            else:
+                await page.locator('button:has-text("Nuevo")').first.click()
+                await page.wait_for_timeout(2500)
+
+            if to_list:
+                to_input = page.locator('div[aria-label="Para"] input, div[aria-label="Para"]').first
+                await to_input.click()
+                for rec in to_list:
+                    await page.keyboard.insert_text(rec)
+                    await page.keyboard.press(";")
+                    await page.wait_for_timeout(100)
+
+            if cc_list:
+                cc_input = page.locator('div[aria-label="CC"] input, div[aria-label="CC"]').first
+                if not await cc_input.is_visible():
+                    cc_btn = page.locator('button:has-text("CC")').first
+                    if await cc_btn.is_visible():
+                        await cc_btn.click()
+                        await page.wait_for_timeout(500)
+                await cc_input.click()
+                for rec in cc_list:
+                    await page.keyboard.insert_text(rec)
+                    await page.keyboard.press(";")
+                    await page.wait_for_timeout(100)
+
+            subject_input = page.locator('input[aria-label="Asunto"], input[placeholder*="asunto"]').first
+            if subject is not None:
+                await subject_input.fill(subject)
+                await page.wait_for_timeout(500)
+
+            body_input = page.locator('div[aria-label="Cuerpo del mensaje"], div[role="textbox"]').first
+            await body_input.click()
+            if clear_signature and not is_reply:
+                await body_input.evaluate('el => { el.innerHTML = "<p><br></p>"; }')
+                await body_input.click()
+                await page.wait_for_timeout(200)
+                await page.keyboard.insert_text(body)
+            else:
+                await page.keyboard.press("Control+Home")
+                await page.keyboard.insert_text(body + "\n\n")
+            await page.wait_for_timeout(1000)
+
+            # Guardar borrador (nunca Enviar): Ctrl+S y esperar indicador "Guardado" o 3s
+            await page.keyboard.press("Control+S")
+            for _ in range(6):  # máx. ~3s si no aparece el indicador
+                await page.wait_for_timeout(500)
+                if await page.locator('text=/Guardado|Saved/').count() > 0:
+                    break
+
+            final_subject = subject
+            if final_subject is None:
+                try:
+                    final_subject = await subject_input.input_value()
+                except Exception:
+                    final_subject = ""
+            dest = ", ".join(to_list) if to_list else ("(destinatarios de la respuesta)" if is_reply else "")
+            cc_summary = f" | CC: {', '.join(cc_list)}" if cc_list else ""
+            kind = " (respuesta a todos)" if is_reply and reply_all else (" (respuesta)" if is_reply else "")
+            return (f"✓ Borrador guardado (sin enviar){kind} | Para: {dest}{cc_summary} | "
+                    f"Asunto: {final_subject or '(sin asunto)'}")
+        except Exception as e:
+            return f"Error al crear borrador: {str(e)}"
+        finally:
+            if page:
+                await page.close()
+            if should_close:
+                await context.close()
+
+
 @mcp.tool()
 async def m365_list_files(account: Optional[str] = None) -> str:
     """Lista los archivos y documentos disponibles en el OneDrive institucional.
