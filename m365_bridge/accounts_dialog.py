@@ -112,6 +112,7 @@ class AccountsDialog(QDialog):
         acc = self._selected()
         if acc:
             launch_gui_for_account(acc)
+            self.accept()
 
     def login(self):
         acc = self._selected()
